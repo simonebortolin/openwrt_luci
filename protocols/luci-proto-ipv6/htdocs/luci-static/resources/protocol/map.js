@@ -1,4 +1,6 @@
 'use strict';
+'require dom';
+'require ui';
 'require form';
 'require network';
 'require tools.widgets as widgets';
@@ -35,6 +37,163 @@ return network.registerProtocol('map', {
 
 	containsDevice: function(ifname) {
 		return (network.getIfnameOf(ifname) == this.getIfname());
+	},
+
+	/* runtime data published by map.sh in the "map" object of ubus data */
+	_getMapData: function() {
+		const d = this._ubus('data');
+
+		return (L.isObject(d) && L.isObject(d.map)) ? d.map : null;
+	},
+
+	_getMapRules: function() {
+		const d = this._getMapData();
+
+		return (d && Array.isArray(d.rule)) ? d.rule : [];
+	},
+
+	/* Basic Mapping Rule, "bmr" is a 1-based index into the rules */
+	_getBMR: function() {
+		const d = this._getMapData();
+		const rules = this._getMapRules();
+
+		if (d && typeof(d.bmr) == 'number' && d.bmr > 0 && d.bmr <= rules.length)
+			return rules[d.bmr - 1];
+
+		return null;
+	},
+
+	_getMapType: function() {
+		const d = this._getMapData();
+
+		switch (d ? d['map-type'] : null) {
+		case 'map-e': return 'MAP-E';
+		case 'map-t': return 'MAP-T';
+		case 'lw4o6': return 'LW4over6';
+		default:      return _('Unknown');
+		}
+	},
+
+	_formatPrefix: function(p, with_mask) {
+		if (!L.isObject(p) || !p.address)
+			return null;
+
+		return (with_mask && typeof(p.mask) == 'number') ? '%s/%d'.format(p.address, p.mask) : p.address;
+	},
+
+	/* number of subscribers sharing one IPv4 address */
+	_getShareRatio: function(rule) {
+		return (L.isObject(rule) && typeof(rule['psid-len']) == 'number') ? Math.pow(2, rule['psid-len']) : -1;
+	},
+
+	_formatRatio: function(ratio) {
+		return ratio > 0 ? '1:%d'.format(ratio) : _('Unknown');
+	},
+
+	_getPortSets: function(rule) {
+		return (L.isObject(rule) && Array.isArray(rule['port-set'])) ? rule['port-set'] : [];
+	},
+
+	_getBR: function() {
+		const d = this._getMapData();
+		const bmr = this._getBMR();
+
+		return this._formatPrefix(bmr ? bmr['dmr-address'] : null, true) || (d ? d.remote : null) || null;
+	},
+
+	/* with a shared address MAP-T/MAP-E only SNAT to it, the interface
+	 * itself may carry no IPv4 address */
+	getIPAddrs: function() {
+		const addrs = this.super('getIPAddrs', []);
+		const bmr = this._getBMR();
+
+		if (addrs.length || !bmr)
+			return addrs;
+
+		const addr = this._formatPrefix(bmr['ipv4-address'], true);
+
+		return addr ? [ addr ] : [];
+	},
+
+	_renderPortSets: function(rule) {
+		return E('div', {}, this._getPortSets(rule).map(function(range) {
+			return E('span', { 'class': 'ifacebadge', 'style': 'margin:2px' }, '%s'.format(range));
+		}));
+	},
+
+	_showPortSets: function(rule) {
+		ui.showModal(_('Port sets') + ' » ' + this.getName(), [
+			this._renderPortSets(rule),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, _('Close'))
+			])
+		]);
+	},
+
+	renderStatus: function(node, extended) {
+		const d = this._getMapData();
+
+		if (!d)
+			return null;
+
+		const bmr = this._getBMR();
+		const ratio = this._getShareRatio(bmr);
+		const portsets = this._getPortSets(bmr);
+
+		if (!extended)
+			return ui.itemlist(node, [
+				_('Type'),        this._getMapType(),
+				_('Shared IPv4'), bmr ? this._formatPrefix(bmr['ipv4-address'], false) : null,
+				_('MAP IPv6'),    bmr ? this._formatPrefix(bmr['ipv6-address'], false) : null,
+				_('Share ratio'), this._formatRatio(ratio),
+				_('Port sets'),   portsets.length ? E('a', {
+					'href': '#',
+					'click': ui.createHandlerFn(this, '_showPortSets', bmr)
+				}, _('%d ranges').format(portsets.length)) : null
+			]);
+
+		const rows = this._getMapRules().map(L.bind(function(rule, idx) {
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td' }, '%d%s'.format(idx + 1, (idx + 1 == d.bmr) ? ' (BMR)' : '')),
+				E('td', { 'class': 'td' }, rule.fmr ? _('yes') : _('no')),
+				E('td', { 'class': 'td' }, this._formatRatio(this._getShareRatio(rule))),
+				E('td', { 'class': 'td' }, this._formatPrefix(rule['ipv4-prefix'], true) || '-'),
+				E('td', { 'class': 'td' }, this._formatPrefix(rule['ipv6-prefix'], true) || '-'),
+				E('td', { 'class': 'td' }, this._formatPrefix(rule['ipv4-address'], false) || '-'),
+				E('td', { 'class': 'td' }, this._formatPrefix(rule['ipv6-address'], false) || '-'),
+				E('td', { 'class': 'td' }, this._formatPrefix(rule['dmr-address'], true) || '-')
+			]);
+		}, this));
+
+		dom.content(node, [
+			ui.itemlist(E('span'), [
+				_('Type'),            this._getMapType(),
+				_('Uplink'),          d.link || null,
+				_('Shared IPv4'),     bmr ? this._formatPrefix(bmr['ipv4-address'], false) : null,
+				_('MAP IPv6'),        bmr ? this._formatPrefix(bmr['ipv6-address'], false) : null,
+				_('BR / DMR / AFTR'), this._getBR(),
+				_('Share ratio'),     this._formatRatio(ratio),
+				_('PSID offset'),     (bmr && typeof(bmr['psid-offset']) == 'number') ? bmr['psid-offset'] : null
+			]),
+			portsets.length ? E('h5', {}, _('Port sets')) : '',
+			portsets.length ? this._renderPortSets(bmr) : '',
+			E('h5', {}, _('Mapping rules')),
+			E('table', { 'class': 'table' }, [
+				E('tr', { 'class': 'tr table-titles' }, [
+					E('th', { 'class': 'th' }, _('Index')),
+					E('th', { 'class': 'th' }, _('FMR')),
+					E('th', { 'class': 'th' }, _('Share ratio')),
+					E('th', { 'class': 'th' }, _('IPv4 prefix')),
+					E('th', { 'class': 'th' }, _('IPv6 prefix')),
+					E('th', { 'class': 'th' }, _('IPv4 address')),
+					E('th', { 'class': 'th' }, _('IPv6 address')),
+					E('th', { 'class': 'th' }, _('BR / DMR / AFTR'))
+				]),
+				...(rows.length ? rows : [ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td' }, E('em', _('There are no rules')))) ])
+			])
+		]);
+
+		return node;
 	},
 
 	renderFormOptions: function(s) {
