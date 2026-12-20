@@ -1,8 +1,10 @@
 'use strict';
 'require dom';
 'require ui';
+'require uci';
 'require form';
 'require network';
+'require tools.mapcalc as mapcalc';
 'require tools.widgets as widgets';
 
 network.registerPatternVirtual(/^map-.+$/);
@@ -90,8 +92,32 @@ return network.registerProtocol('map', {
 		return ratio > 0 ? '1:%d'.format(ratio) : _('Unknown');
 	},
 
-	_getPortSets: function(rule) {
-		return (L.isObject(rule) && Array.isArray(rule['port-set'])) ? rule['port-set'] : [];
+	/* port sets of a rule as published by map.sh ("start-end"), in the
+	 * shape of a mapcalc result for the shared renderers */
+	_getPorts: function(rule) {
+		const sets = (L.isObject(rule) && Array.isArray(rule['port-set'])) ? rule['port-set'] : [];
+		const ports = sets.map((ps) => String(ps).split('-').map((n) => +n))
+			.filter((r) => r.length == 2 && r.every(Number.isInteger))
+			.sort((a, b) => a[0] - b[0]);
+		const offset = (L.isObject(rule) && typeof(rule['psid-offset']) == 'number') ? rule['psid-offset'] : 6;
+
+		return {
+			ports, offset,
+			rangesize: ports.length ? ports[0][1] - ports[0][0] + 1 : 0,
+			portcount: ports.reduce((n, r) => n + r[1] - r[0] + 1, 0)
+		};
+	},
+
+	/* the PSID is the last 16 bits of the MAP IPv6 address (RFC 7597 6) */
+	_getPSID: function(rule) {
+		const addr = mapcalc.parseIPv6(L.isObject(rule) && L.isObject(rule['ipv6-address']) ? rule['ipv6-address'].address : null);
+
+		if (addr === null || !(rule['psid-len'] > 0))
+			return null;
+
+		const legacy = (this.get('legacymap') == '1');
+
+		return Number((legacy ? (addr >> 8n) : addr) & 0xffffn);
 	},
 
 	_getBR: function() {
@@ -115,15 +141,9 @@ return network.registerProtocol('map', {
 		return addr ? [ addr ] : [];
 	},
 
-	_renderPortSets: function(rule) {
-		return E('div', {}, this._getPortSets(rule).map(function(range) {
-			return E('span', { 'class': 'ifacebadge', 'style': 'margin:2px' }, '%s'.format(range));
-		}));
-	},
-
 	_showPortSets: function(rule) {
 		ui.showModal(_('Port sets') + ' » ' + this.getName(), [
-			this._renderPortSets(rule),
+			...this._renderChecks(this._getPorts(rule), null, null),
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, _('Close'))
 			])
@@ -138,7 +158,8 @@ return network.registerProtocol('map', {
 
 		const bmr = this._getBMR();
 		const ratio = this._getShareRatio(bmr);
-		const portsets = this._getPortSets(bmr);
+		const ports = this._getPorts(bmr);
+		const psid = this._getPSID(bmr);
 
 		if (!extended)
 			return ui.itemlist(node, [
@@ -146,10 +167,10 @@ return network.registerProtocol('map', {
 				_('Shared IPv4'), bmr ? this._formatPrefix(bmr['ipv4-address'], false) : null,
 				_('MAP IPv6'),    bmr ? this._formatPrefix(bmr['ipv6-address'], false) : null,
 				_('Share ratio'), this._formatRatio(ratio),
-				_('Port sets'),   portsets.length ? E('a', {
+				_('Port sets'),   ports.ports.length ? E('a', {
 					'href': '#',
 					'click': ui.createHandlerFn(this, '_showPortSets', bmr)
-				}, _('%d ranges').format(portsets.length)) : null
+				}, _('%d ports in %d ranges').format(ports.portcount, ports.ports.length)) : null
 			]);
 
 		const rows = this._getMapRules().map(L.bind(function(rule, idx) {
@@ -173,10 +194,11 @@ return network.registerProtocol('map', {
 				_('MAP IPv6'),        bmr ? this._formatPrefix(bmr['ipv6-address'], false) : null,
 				_('BR / DMR / AFTR'), this._getBR(),
 				_('Share ratio'),     this._formatRatio(ratio),
-				_('PSID offset'),     (bmr && typeof(bmr['psid-offset']) == 'number') ? bmr['psid-offset'] : null
+				_('PSID offset'),     (bmr && typeof(bmr['psid-offset']) == 'number') ? bmr['psid-offset'] : null,
+				_('PSID'),            (psid != null) ? '%d (0x%s)'.format(psid, psid.toString(16)) : null
 			]),
-			portsets.length ? E('h5', {}, _('Port sets')) : '',
-			portsets.length ? this._renderPortSets(bmr) : '',
+			ports.ports.length ? E('h5', {}, _('Port sets')) : '',
+			...this._renderChecks(ports, (d['map-type'] == 'map-t') ? this._getBR() : null, d['map-type']),
 			E('h5', {}, _('Mapping rules')),
 			E('table', { 'class': 'table' }, [
 				E('tr', { 'class': 'tr table-titles' }, [
@@ -197,40 +219,143 @@ return network.registerProtocol('map', {
 	},
 
 	renderFormOptions: function(s) {
-		var o;
+		const opts = [ 'maptype', 'peeraddr', 'ipaddr', 'ip4prefixlen', 'ip6prefix', 'ip6prefixlen',
+			'ealen', 'psidlen', 'offset', 'legacymap', '_pd' ];
+		const proto = this;
+		let o;
+
+		/* current form values, for validation and the preview */
+		const values = function(section_id) {
+			const v = {};
+
+			for (const name of opts) {
+				const opt = s.children.filter((c) => c.option == name)[0];
+				const val = opt ? opt.formvalue(section_id) : null;
+
+				v[name] = (val != null) ? val : uci.get('network', section_id, name);
+			}
+
+			return v;
+		};
+
+		const calc = function(v, with_pd) {
+			return mapcalc.calc({
+				type: v.maptype, ip6prefix: v.ip6prefix, ip6prefixlen: v.ip6prefixlen,
+				ipaddr: v.ipaddr, ip4prefixlen: v.ip4prefixlen, ealen: v.ealen,
+				psidlen: v.psidlen, offset: v.offset, legacy: v.legacymap,
+				pd: with_pd ? v._pd : null
+			});
+		};
+
+		const update = function(section_id) {
+			const node = document.getElementById('%s-map-preview'.format(section_id));
+
+			if (node)
+				proto._renderPreview(node, values(section_id), calc);
+		};
+
+		const onchange = function(ev, section_id) {
+			update(section_id);
+		};
 
 		o = s.taboption('general', form.ListValue, 'maptype', _('Type'));
 		o.value('map-e', 'MAP-E');
 		o.value('map-t', 'MAP-T');
 		o.value('lw4o6', 'LW4over6');
+		o.onchange = onchange;
 
-		o = s.taboption('general', form.Value, 'peeraddr', _('BR / DMR / AFTR'));
-		o.rmempty  = false;
+		o = s.taboption('general', form.Value, 'peeraddr', _('BR / DMR / AFTR'),
+			_('MAP-T: the Default Mapping Rule (DMR) prefix of the BR, e.g. %s (RFC 7599 5.1, at most /96). MAP-E: the BR address. LW4over6: the AFTR address.')
+				.format('<code>2001:db8:ffff::/64</code>'));
+		o.rmempty = false;
 		o.datatype = 'ip6addr';
+		o.validate = function(section_id, value) {
+			const m = String(value ?? '').match(/^[^/]+(?:\/(\d{1,3}))?$/);
 
-		o = s.taboption('general', form.Value, 'ipaddr', _('IPv4 prefix'));
+			if (value && m && m[1] != null && values(section_id).maptype != 'map-t')
+				return _('Only MAP-T takes a prefix here, MAP-E and LW4over6 take an address');
+
+			if (value && m && m[1] != null && +m[1] > 96)
+				return _('The DMR prefix length must not exceed 96');
+
+			return true;
+		};
+		o.onchange = onchange;
+
+		o = s.taboption('general', form.Value, 'ipaddr', _('IPv4 prefix'),
+			_('Rule IPv4 prefix of the Basic Mapping Rule, shared by all CEs of the MAP domain.'));
 		o.datatype = 'ip4addr';
+		o.onchange = onchange;
 
 		o = s.taboption('general', form.Value, 'ip4prefixlen', _('IPv4 prefix length'), _('The length of the IPv4 prefix in bits, the remainder is used in the IPv6 addresses.'));
 		o.placeholder = '32';
 		o.datatype    = 'range(0,32)';
+		o.onchange = onchange;
 
 		o = s.taboption('general', form.Value, 'ip6prefix', _('IPv6 prefix'), _('The IPv6 prefix assigned to the provider, usually ends with <code>::</code>'));
 		o.rmempty  = false;
 		o.datatype = 'ip6addr';
+		o.onchange = onchange;
 
 		o = s.taboption('general', form.Value, 'ip6prefixlen', _('IPv6 prefix length'), _('The length of the IPv6 prefix in bits'));
 		o.placeholder = '16';
 		o.datatype = 'or(range(0,64),128)';
+		o.onchange = onchange;
 
-		o = s.taboption('general', form.Value, 'ealen', _('EA-bits length'));
+		o = s.taboption('general', form.Value, 'ealen', _('EA-bits length'),
+			_('Embedded Address bits: the IPv4 suffix (32 minus the IPv4 prefix length) followed by the PSID. Defaults to the end-user prefix length minus the IPv6 prefix length.'));
 		o.datatype = 'range(0,48)';
+		o.validate = function(section_id, value) {
+			const v = values(section_id);
 
-		o = s.taboption('general', form.Value, 'psidlen', _('PSID-bits length'));
-		o.datatype = 'range(0,16)';
+			/* only judge the combination once both rule prefixes are valid */
+			if (!mapcalc.parsePrefix(v.ip6prefix, v.ip6prefixlen, 6) || !mapcalc.parsePrefix(v.ipaddr, v.ip4prefixlen || 32, 4))
+				return true;
 
-		o = s.taboption('general', form.Value, 'offset', _('PSID offset'));
+			if ((value == null || value === '') && v.maptype != 'lw4o6' && !v._pd)
+				return true;
+
+			v.ealen = value;
+
+			const r = calc(v, true);
+
+			return r.error ? r.error : true;
+		};
+		o.onchange = onchange;
+
+		o = s.taboption('general', form.Value, 'psidlen', _('PSID-bits length'),
+			_('Port Set ID length; leave empty to derive it from the EA-bits length. The sharing ratio is 2 to the power of this value.'));
 		o.datatype = 'range(0,16)';
+		o.onchange = onchange;
+
+		o = s.taboption('general', form.Value, 'offset', _('PSID offset'),
+			_('Number of most significant port bits (a) before the PSID; ports with these bits all zero (0-1023 with the default) are never used. Default 6, 0 for LW4over6.'));
+		o.datatype = 'range(0,15)';
+		o.placeholder = '6';
+		o.onchange = onchange;
+
+		o = s.taboption('general', form.Value, '_pd', _('End-user IPv6 prefix'),
+			_('Only used for the preview below, not saved: the prefix delegated to this router, which the BMR maps to the IPv4 address and port set.'));
+		o.datatype = 'cidr6';
+		o.modalonly = true;
+		o.placeholder = '2001:db8:12:3400::/56';
+		o.load = function(section_id) {
+			return proto._findPD(uci.get('network', section_id, 'ip6prefix'), uci.get('network', section_id, 'ip6prefixlen'));
+		};
+		o.write = o.remove = function() {};
+		o.onchange = onchange;
+
+		o = s.taboption('general', form.DummyValue, '_map_preview', _('Preview'));
+		o.modalonly = true;
+		o.cfgvalue = function(section_id) {
+			const node = E('div', { 'id': '%s-map-preview'.format(section_id), 'class': 'cbi-value-description' });
+
+			/* the form widgets exist only after rendering */
+			window.requestAnimationFrame(function() { update(section_id); });
+
+			return node;
+		};
+		o.write = o.remove = function() {};
 
 		o = s.taboption('advanced', widgets.NetworkSelect, 'tunlink', _('Tunnel Link'));
 		o.nocreate = true;
@@ -245,5 +370,147 @@ return network.registerProtocol('map', {
 		o.datatype    = 'max(9200)';
 
 		o = s.taboption('advanced', form.Flag, 'legacymap', _('Use legacy MAP'), _('Use legacy MAP interface identifier format (draft-ietf-softwire-map-00) instead of RFC7597'));
-	}
+		o.onchange = onchange;
+	},
+
+	/* a delegated prefix inside the rule IPv6 prefix, if this router has one */
+	_findPD: function(ip6prefix, ip6prefixlen) {
+		const rule = mapcalc.parsePrefix(ip6prefix, ip6prefixlen, 6);
+
+		if (!rule)
+			return Promise.resolve(null);
+
+		return network.getNetworks().then(function(nets) {
+			const shift = BigInt(128 - rule.len);
+
+			for (const net of nets) {
+				const prefixes = (typeof(net.getIP6Prefixes) == 'function') ? net.getIP6Prefixes() : L.toArray(net.getIP6Prefix());
+
+				for (const p of (prefixes || [])) {
+					const pd = mapcalc.parsePrefix(p, null, 6);
+
+					if (pd && pd.len >= rule.len && (pd.addr >> shift) == (rule.addr >> shift))
+						return p;
+				}
+			}
+
+			return null;
+		}).catch(function() { return null; });
+	},
+
+	/* bit layout of the end-user prefix: rule prefix, IPv4 suffix, PSID, subnet */
+	_renderBits: function(r) {
+		const seg = function(len, label, color) {
+			return len > 0 ? E('div', {
+				'title': '%s: %d %s'.format(label, len, _('bits')),
+				'style': 'flex:%d 1 0;min-width:2.5em;padding:.2em .3em;background:%s;color:#fff;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'.format(len, color)
+			}, '%s (%d)'.format(label, len)) : '';
+		};
+		const rest = Math.max(Math.max(r.pdlen ?? 64, 64) - r.eulen, 0);
+
+		return E('div', { 'style': 'display:flex;font-size:90%;margin:.3em 0;border-radius:3px;overflow:hidden' }, [
+			seg(r.eulen - r.ealen, _('Rule IPv6 prefix'), '#5c6b7a'),
+			seg(r.suffixlen, _('IPv4 suffix'), '#2e7d32'),
+			seg(r.psidlen, _('PSID'), '#1565c0'),
+			seg(rest, _('Subnet'), '#9e9e9e')
+		]);
+	},
+
+	_renderPortSets: function(ports, highlight) {
+		return E('div', { 'style': 'display:flex;flex-wrap:wrap' }, ports.map(function(range) {
+			const hit = highlight != null && highlight >= range[0] && highlight <= range[1];
+
+			return E('span', {
+				'class': 'ifacebadge',
+				'style': 'margin:2px;%s'.format(hit ? 'outline:2px solid #2e7d32' : '')
+			}, (range[0] == range[1]) ? '%d'.format(range[0]) : '%d-%d'.format(range[0], range[1]));
+		}));
+	},
+
+	/* port and DMR checks, shared by the preview and the status dialog */
+	_renderChecks: function(r, dmr, maptype) {
+		const portres = E('span');
+		const dmrres = E('span');
+		const ports = E('div');
+		const rows = [];
+
+		const checkPort = L.bind(function(ev) {
+			const port = +ev.target.value;
+
+			if (!ev.target.value) {
+				dom.content(portres, '');
+			}
+			else if (!Number.isInteger(port) || port < 1 || port > 65535) {
+				dom.content(portres, E('em', _('Invalid port')));
+			}
+			else {
+				const range = mapcalc.findPort(r, port);
+
+				dom.content(portres, range
+					? E('span', { 'style': 'color:#2e7d32' }, _('Usable, in range %d-%d').format(range[0], range[1]))
+					: E('span', { 'style': 'color:#c62828' }, _('Not in the port sets of this CE')));
+			}
+
+			dom.content(ports, this._renderPortSets(r.ports, (port > 0) ? port : null));
+		}, this);
+
+		const checkDmr = function(ev) {
+			const addr = ev.target.value ? mapcalc.dmrAddress(dmr, ev.target.value) : null;
+
+			dom.content(dmrres, ev.target.value ? (addr ? E('code', addr) : E('em', _('Invalid IPv4 address or DMR prefix length'))) : '');
+		};
+
+		if (r.ports.length) {
+			rows.push(E('p', {}, [
+				_('Check port') + ' ',
+				E('input', { 'type': 'number', 'min': 1, 'max': 65535, 'style': 'width:8em', 'input': checkPort }),
+				' ', portres
+			]));
+		}
+
+		if (maptype == 'map-t' && dmr) {
+			rows.push(E('p', {}, [
+				_('IPv4 destination to IPv6 (DMR, RFC 6052)') + ' ',
+				E('input', { 'type': 'text', 'placeholder': '192.0.2.1', 'style': 'width:10em', 'input': checkDmr }),
+				' ', dmrres
+			]));
+		}
+
+		if (r.ports.length) {
+			rows.push(E('p', {}, _('%d ports in %d ranges of %d; ports with A = 0 (0-%d) are excluded (RFC 7597 5.1).')
+				.format(r.portcount, r.ports.length, r.rangesize, (1 << (16 - r.offset)) - 1)));
+			dom.content(ports, this._renderPortSets(r.ports));
+			rows.push(ports);
+		}
+
+		return rows;
+	},
+
+	_renderPreview: function(node, v, calc) {
+		const r = calc(v, true);
+
+		if (r.error) {
+			dom.content(node, E('em', {}, r.error));
+			return;
+		}
+
+		const hex = function(n, w) { return '0x' + n.toString(16).padStart(w, '0'); };
+
+		dom.content(node, [
+			this._renderBits(r),
+			ui.itemlist(E('span'), [
+				_('Rule IPv6 prefix'),       r.ip6prefix,
+				_('Rule IPv4 prefix'),       r.ip4prefix,
+				_('End-user prefix length'), (v.maptype != 'lw4o6') ? '/%d'.format(r.eulen) : null,
+				_('EA-bits length'),         '%d = %d + %d'.format(r.ealen, r.suffixlen, r.psidlen),
+				_('PSID offset / length'),   '%d / %d'.format(r.offset, r.psidlen),
+				_('Share ratio'),            '1:%d'.format(r.ratio),
+				_('IPv4 address'),           r.ipv4 ? ((r.ipv4len < 32) ? '%s/%d'.format(r.ipv4, r.ipv4len) : r.ipv4) : null,
+				_('PSID'),                   (r.psid != null && r.psidlen > 0) ? '%d (%s)'.format(r.psid, hex(r.psid, Math.ceil(r.psidlen / 4))) : null,
+				_('MAP IPv6 address'),       r.ipv6 || null,
+				_('Information'),            r.ipv4 ? null : _('Enter the end-user IPv6 prefix to compute the IPv4 address and the port sets.')
+			]),
+			...this._renderChecks(r, v.peeraddr, v.maptype)
+		]);
+	},
 });
