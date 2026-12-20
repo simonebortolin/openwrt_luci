@@ -146,7 +146,7 @@ function render_status(node, ifc, with_device) {
 			null, E('em', _('Interface is marked for deletion'))
 		]);
 
-	desc = desc ? '%s (%s)'.format(desc, ifc.getI18n()) : ifc.getI18n();
+	desc = desc ? '%s (%s)'.format(ifc.getI18n(), desc) : ifc.getI18n();
 
 	const changecount = with_device ? 0 : count_changes(ifc.getName());
 	const maindev = iface_device(ifc);
@@ -156,21 +156,29 @@ function render_status(node, ifc, with_device) {
 	const cond01 = cond00 && macaddr;
 	const cond02 = cond00 && maindev;
 
+	const expires = changecount ? -1 : ifc.getExpiry();
+	const protoStatus = changecount ? null : ifc.renderStatus(E('span'), false);
+
 	function addEntries(label, array) {
 		return Array.isArray(array) ? array.flatMap((item) => [label, item]) : [label, null];
 	}
 
-	return ui.itemlist(node, [
+	const head = [
 		_('Protocol'), with_device ? null : (desc || '?'),
 		_('Device'), with_device ? (maindev ? maindev.getShortName() : E('em', _('Not present'))) : null,
 		_('Carrier'), (cond02) ? (carrier ? _('Present') : _('Absent')) : null,
 		_('Uptime'), (!changecount && ifc.isUp()) ? '%t'.format(ifc.getUptime()) : null,
 		_('MAC'), (cond01) ? macaddr : null,
 		_('RX'), (cond02) ? '%.2mB (%d %s)'.format(maindev.getRXBytes(), maindev.getRXPackets(), _('Pkts.')) : null,
-		_('TX'), (cond02) ? '%.2mB (%d %s)'.format(maindev.getTXBytes(), maindev.getTXPackets(), _('Pkts.')) : null,
+		_('TX'), (cond02) ? '%.2mB (%d %s)'.format(maindev.getTXBytes(), maindev.getTXPackets(), _('Pkts.')) : null
+	];
+	const addrs = [
 		...addEntries(_('IPv4'), changecount ? [] : ifc.getIPAddrs()),
 		...addEntries(_('IPv6'), changecount ? [] : ifc.getIP6Addrs()),
-		...addEntries(_('IPv6-PD'), changecount ? null : ifc.getIP6Prefixes?.()),
+		...addEntries(_('IPv6-PD'), changecount ? null : ifc.getIP6Prefixes?.())
+	];
+	const tail = [
+		_('Expires'), (typeof(expires) == 'number' && expires > -1) ? '%t'.format(expires) : null,
 		_('Information'), with_device ? null : (ifc.get('disabled') != '1' ? null : _('Interface disabled')),
 		_('Information'), with_device ? null : (ifc.get('auto') != '0' ? null : _('Not started on boot')),
 		...addEntries(_('Error'), ifc.getErrors()),
@@ -178,6 +186,37 @@ function render_status(node, ifc, with_device) {
 			href: '#',
 			click: L.bind(ui.changes.displayChanges, ui.changes)
 		}, _('Interface has %d pending changes').format(changecount)) : null
+	];
+
+	/* a protocol status (e.g. MAP rules) replaces the address list */
+	if (!protoStatus)
+		return ui.itemlist(node, [ ...head, ...addrs, ...tail ]);
+
+	dom.content(node, [
+		ui.itemlist(E('span'), head),
+		protoStatus,
+		ui.itemlist(E('span'), tail)
+	]);
+
+	return node;
+}
+
+/* full protocol status of an interface in a dialog, used for dynamic
+ * interfaces which have no edit dialog */
+function show_proto_status(ifc) {
+	const node = ifc.renderStatus(E('div'), true);
+
+	if (!node)
+		return;
+
+	ui.showModal(_('Status') + ' » ' + ifc.getName(), [
+		node,
+		E('div', { 'class': 'right' }, [
+			E('button', {
+				'class': 'cbi-button cbi-button-neutral',
+				'click': ui.hideModal
+			}, _('Close'))
+		])
 	]);
 }
 
@@ -389,7 +428,10 @@ return view.extend({
 				dom.content(dsc, E('em', _('Interface not present or not connected yet.')));
 			}
 
-			if (stat) {
+			if (stat && ifc.renderStatus(stat, true)) {
+				stat.classList.remove('ifacebadge', 'large');
+			}
+			else if (stat) {
 				const dev = iface_device(ifc);
 				dom.content(stat, [
 					E('img', {
@@ -617,6 +659,15 @@ return view.extend({
 				tdEl.lastChild.lastChild
 			]);
 
+			/* appended last, the indexes used below stay the same */
+			if (dynamic && net && net.renderStatus(E('div'), false)) {
+				tdEl.lastChild.appendChild(E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'click': ui.createHandlerFn(this, show_proto_status, net),
+					'title': _('Show the protocol status of this interface')
+				}, _('Status')));
+			}
+
 			if (!dynamic && net && !uci.get('network', net.getName())) {
 				tdEl.lastChild.childNodes[0].disabled = true;
 				tdEl.lastChild.childNodes[1].disabled = true;
@@ -671,8 +722,11 @@ return view.extend({
 				o.modalonly = true;
 				o.cfgvalue = L.bind(function(section_id) {
 					const net = this.networks.filter(function(n) { return n.getName() == section_id })[0];
+					const custom = net ? net.renderStatus(E('div', {
+						'id': '%s-ifc-status'.format(section_id)
+					}), true) : null;
 
-					return render_modal_status(E('div', {
+					return custom || render_modal_status(E('div', {
 						'id': '%s-ifc-status'.format(section_id),
 						'class': 'ifacebadge large'
 					}), net);
