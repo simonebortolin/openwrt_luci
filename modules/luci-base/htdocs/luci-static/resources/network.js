@@ -862,6 +862,13 @@ Network = baseclass.extend(/** @lends LuCI.network.prototype */ {
 
 			renderFormOptions(section) {
 
+			},
+
+			/* Protocols may render their own runtime status, e.g. MAP rules.
+			 * Return the filled node, or null to use the generic view.
+			 * `extended` selects the full view used in the edit dialog. */
+			renderStatus(node, extended) {
+				return null;
 			}
 		}, methods, {
 			__init__(name) {
