@@ -1,0 +1,10 @@
+{
+	"luci-proto-ipv6": {
+		"description": "Grant access to the MAP port usage of a shared IPv4 address",
+		"read": {
+			"ubus": {
+				"luci.map": [ "getPortUsage" ]
+			}
+		}
+	}
+}

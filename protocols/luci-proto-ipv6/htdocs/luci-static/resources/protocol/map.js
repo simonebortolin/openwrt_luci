@@ -4,10 +4,65 @@
 'require uci';
 'require form';
 'require network';
+'require rpc';
 'require tools.mapcalc as mapcalc';
 'require tools.widgets as widgets';
 
 network.registerPatternVirtual(/^map-.+$/);
+
+const callPortUsage = rpc.declare({
+	object: 'luci.map',
+	method: 'getPortUsage',
+	params: [ 'address' ],
+	expect: { '': {} }
+});
+
+/* last port usage per shared address, refreshed in the background while
+ * the interface overview re-renders the status */
+const usageCache = {};
+
+function fetchUsage(address) {
+	const c = usageCache[address] ??= { data: null, ts: 0, pending: null };
+
+	if (!c.pending)
+		c.pending = callPortUsage(address).then(function(res) {
+			c.data = (L.isObject(res) && !res.error) ? res : null;
+			c.ts = Date.now();
+			c.pending = null;
+
+			return c.data;
+		}, function() {
+			c.data = null;
+			c.ts = Date.now();
+			c.pending = null;
+
+			return null;
+		});
+
+	return c.pending;
+}
+
+function cachedUsage(address) {
+	const c = usageCache[address];
+
+	if (!c || Date.now() - c.ts > 4000)
+		fetchUsage(address);
+
+	return c ? c.data : null;
+}
+
+/* fill colour of a usage ratio */
+function fillColor(ratio) {
+	return ratio >= 0.9 ? '#c62828' : (ratio >= 0.6 ? '#ef6c00' : '#2e7d32');
+}
+
+function meter(ratio, width) {
+	return E('span', {
+		'style': 'display:inline-block;vertical-align:middle;width:%s;height:.6em;margin:0 .4em;background:rgba(127,127,127,.25);border-radius:3px;overflow:hidden'.format(width || '6em')
+	}, E('span', {
+		'style': 'display:block;height:100%%;width:%.1f%%;background:%s'.format(Math.min(ratio, 1) * 100, fillColor(ratio))
+	}));
+}
 network.registerErrorCode('INVALID_MAP_RULE', _('MAP rule is invalid'));
 network.registerErrorCode('NO_MATCHING_PD',   _('No matching prefix delegation'));
 network.registerErrorCode('UNSUPPORTED_TYPE', _('Unsupported MAP type'));
@@ -92,6 +147,155 @@ return network.registerProtocol('map', {
 		return ratio > 0 ? '1:%d'.format(ratio) : _('Unknown');
 	},
 
+	_formatRatioLong: function(ratio, psid) {
+		if (!(ratio > 0))
+			return _('Unknown');
+
+		return '%s (%s)%s'.format(this._formatRatio(ratio),
+			(ratio > 1) ? _('%d users per IPv4 address').format(ratio) : _('whole IPv4 address'),
+			(psid != null && ratio > 1) ? ' · PSID %d'.format(psid) : '');
+	},
+
+	/* per port set: active translated ports and connections (conntrack),
+	 * new connections (SNAT rule counters); overall: ports in use per
+	 * protocol and whether fw4 spreads connections over the sets */
+	_summarizeUsage: function(ports, usage) {
+		if (!usage || !ports.ports.length)
+			return null;
+
+		const shift = 16 - ports.offset;
+		const ranges = ports.ports.map((r) => ({
+			start: r[0], end: r[1], a: r[0] >> shift, size: r[1] - r[0] + 1,
+			ports: {}, conns: 0, created: 0, rules: 0
+		}));
+		const find = (port) => {
+			for (const r of ranges)
+				if (port >= r.start && port <= r.end)
+					return r;
+			return null;
+		};
+		const inuse = {};
+		let conns = 0, foreign = 0;
+
+		for (const key in (usage.conntrack?.ports ?? {})) {
+			const [ proto, p ] = key.split('/');
+			const n = usage.conntrack.ports[key];
+			const r = find(+p);
+
+			if (!r) {
+				foreign += n;
+				continue;
+			}
+
+			r.ports[proto] = (r.ports[proto] ?? 0) + 1;
+			r.conns += n;
+			inuse[proto] = (inuse[proto] ?? 0) + 1;
+			conns += n;
+		}
+
+		let dist = null, spread = 0;
+
+		if (Array.isArray(usage.rules)) {
+			for (const rule of usage.rules) {
+				const r = ranges.filter((x) => x.start == rule.start && x.end == rule.end)[0];
+
+				if (r) {
+					r.created += rule.packets;
+					r.rules++;
+				}
+
+				if (rule.numgen)
+					spread++;
+			}
+
+			const covered = ranges.filter((r) => r.rules > 0).length;
+
+			if (!usage.rules.length)
+				dist = 'none';
+			else if (ranges.length < 2 || spread > 0)
+				dist = (covered < ranges.length) ? 'partial' : 'spread';
+			else
+				dist = 'first';
+		}
+
+		/* the fullest protocol in each set */
+		for (const r of ranges)
+			r.fill = Math.max(0, ...Object.values(r.ports)) / r.size;
+
+		return {
+			ranges, inuse, conns, foreign, dist,
+			busiest: Math.max(0, ...Object.values(inuse)),
+			hot: ranges.filter((r) => r.fill >= 0.8)
+		};
+	},
+
+	_renderInUse: function(ports, sum) {
+		if (!sum)
+			return null;
+
+		const parts = [ 'tcp', 'udp', 'icmp' ].filter((p) => sum.inuse[p])
+			.map((p) => '%s %d'.format(p.toUpperCase(), sum.inuse[p]));
+
+		return E('span', {}, [
+			_('%d of %d').format(sum.busiest, ports.portcount),
+			meter(sum.busiest / ports.portcount),
+			parts.length ? '(%s)'.format(parts.join(' · ')) : E('em', _('no active connections')),
+			sum.hot.length ? E('span', { 'style': 'color:#ef6c00' }, ' · ⚠ ' + _('almost full: %s').format(
+				sum.hot.slice(0, 3).map((r) => '%d-%d (%d%%)'.format(r.start, r.end, Math.round(r.fill * 100))).join(', ') +
+				(sum.hot.length > 3 ? ' …' : ''))) : ''
+		]);
+	},
+
+	_renderDistribution: function(ports, sum) {
+		if (!sum || sum.dist == null)
+			return null;
+
+		switch (sum.dist) {
+		case 'spread':
+			return E('span', { 'style': 'color:#2e7d32' }, '✓ ' + _('spread over all %d ranges').format(ports.ports.length));
+		case 'partial':
+			return E('span', { 'style': 'color:#ef6c00' }, '⚠ ' + _('SNAT rules cover only %d of %d ranges').format(
+				sum.ranges.filter((r) => r.rules > 0).length, ports.ports.length));
+		case 'first':
+			return E('span', { 'style': 'color:#c62828', 'title': 'OpenWrt #14449' },
+				'⚠ ' + _('only the first range is used: firewall4 lacks the port set fix (OpenWrt #14449)'));
+		default:
+			return E('span', { 'style': 'color:#c62828' }, '⚠ ' + _('no SNAT rules for this address'));
+		}
+	},
+
+	/* connections per port set */
+	_renderUsageTable: function(sum) {
+		if (!sum)
+			return '';
+
+		const maxc = Math.max(1, ...sum.ranges.map((r) => r.created));
+
+		return E('div', { 'style': 'max-height:40vh;overflow:auto;margin:.5em 0' }, E('table', { 'class': 'table' }, [
+			E('tr', { 'class': 'tr table-titles' }, [
+				E('th', { 'class': 'th' }, _('Range')),
+				E('th', { 'class': 'th' }, 'A'),
+				E('th', { 'class': 'th' }, _('Ports in use')),
+				E('th', { 'class': 'th' }, _('Active connections')),
+				E('th', { 'class': 'th', 'title': _('Connections that took this range since the firewall rules were loaded') }, _('New connections'))
+			]),
+			...sum.ranges.map((r) => E('tr', { 'class': 'tr', 'data-range': r.start }, [
+				E('td', { 'class': 'td', 'style': 'white-space:nowrap' }, '%d-%d'.format(r.start, r.end)),
+				E('td', { 'class': 'td' }, r.a),
+				E('td', { 'class': 'td', 'style': 'white-space:nowrap' }, [
+					meter(r.fill, '4em'),
+					Object.keys(r.ports).sort().map((p) => '%s %d'.format(p.toUpperCase(), r.ports[p])).join(' · ') || '-'
+				]),
+				E('td', { 'class': 'td' }, r.conns || '-'),
+				E('td', { 'class': 'td', 'style': 'white-space:nowrap' }, r.rules ? [
+					E('span', {
+						'style': 'display:inline-block;vertical-align:middle;height:.6em;margin-right:.4em;background:#1565c0;width:%.1fem'.format(4 * r.created / maxc)
+					}), '%d'.format(r.created)
+				] : E('em', _('no rule')))
+			]))
+		]));
+	},
+
 	/* port sets of a rule as published by map.sh ("start-end"), in the
 	 * shape of a mapcalc result for the shared renderers */
 	_getPorts: function(rule) {
@@ -142,12 +346,36 @@ return network.registerProtocol('map', {
 	},
 
 	_showPortSets: function(rule) {
-		ui.showModal(_('Port sets') + ' » ' + this.getName(), [
-			...this._renderChecks(this._getPorts(rule), null, null),
-			E('div', { 'class': 'right' }, [
-				E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, _('Close'))
-			])
-		]);
+		const ports = this._getPorts(rule);
+		const addr = this._formatPrefix(rule ? rule['ipv4-address'] : null, false);
+
+		const render = L.bind(function(usage) {
+			const sum = this._summarizeUsage(ports, usage);
+
+			ui.showModal(_('Port sets') + ' » ' + this.getName(), [
+				sum ? ui.itemlist(E('span'), [
+					_('Ports in use'), this._renderInUse(ports, sum),
+					_('Distribution'), this._renderDistribution(ports, sum),
+					_('Other connections'), sum.foreign ? _('%d outside the port sets').format(sum.foreign) : null
+				]) : '',
+				...this._renderChecks(ports, null, null, sum),
+				sum ? E('h5', {}, _('Connections per range')) : '',
+				this._renderUsageTable(sum),
+				E('div', { 'class': 'right' }, [
+					addr ? E('button', {
+						'class': 'cbi-button cbi-button-action',
+						'click': () => fetchUsage(addr).then(render)
+					}, _('Refresh')) : '',
+					' ',
+					E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, _('Close'))
+				])
+			]);
+		}, this);
+
+		if (!addr)
+			return render(null);
+
+		return fetchUsage(addr).then(render);
 	},
 
 	renderStatus: function(node, extended) {
@@ -160,17 +388,21 @@ return network.registerProtocol('map', {
 		const ratio = this._getShareRatio(bmr);
 		const ports = this._getPorts(bmr);
 		const psid = this._getPSID(bmr);
+		const addr = bmr ? this._formatPrefix(bmr['ipv4-address'], false) : null;
+		const sum = (addr && ports.ports.length) ? this._summarizeUsage(ports, cachedUsage(addr)) : null;
 
 		if (!extended)
 			return ui.itemlist(node, [
-				_('Type'),        this._getMapType(),
-				_('Shared IPv4'), bmr ? this._formatPrefix(bmr['ipv4-address'], false) : null,
-				_('MAP IPv6'),    bmr ? this._formatPrefix(bmr['ipv6-address'], false) : null,
-				_('Share ratio'), this._formatRatio(ratio),
-				_('Port sets'),   ports.ports.length ? E('a', {
+				_('Type'),         this._getMapType(),
+				_('Shared IPv4'),  addr,
+				_('MAP IPv6'),     bmr ? this._formatPrefix(bmr['ipv6-address'], false) : null,
+				_('Share ratio'),  this._formatRatioLong(ratio, psid),
+				_('Port sets'),    ports.ports.length ? E('a', {
 					'href': '#',
 					'click': ui.createHandlerFn(this, '_showPortSets', bmr)
-				}, _('%d ports in %d ranges').format(ports.portcount, ports.ports.length)) : null
+				}, _('%d ports in %d ranges').format(ports.portcount, ports.ports.length)) : null,
+				_('Ports in use'), this._renderInUse(ports, sum),
+				_('Distribution'), this._renderDistribution(ports, sum)
 			]);
 
 		const rows = this._getMapRules().map(L.bind(function(rule, idx) {
@@ -193,12 +425,14 @@ return network.registerProtocol('map', {
 				_('Shared IPv4'),     bmr ? this._formatPrefix(bmr['ipv4-address'], false) : null,
 				_('MAP IPv6'),        bmr ? this._formatPrefix(bmr['ipv6-address'], false) : null,
 				_('BR / DMR / AFTR'), this._getBR(),
-				_('Share ratio'),     this._formatRatio(ratio),
+				_('Share ratio'),     this._formatRatioLong(ratio, null),
+				_('Ports in use'),    this._renderInUse(ports, sum),
+				_('Distribution'),    this._renderDistribution(ports, sum),
 				_('PSID offset'),     (bmr && typeof(bmr['psid-offset']) == 'number') ? bmr['psid-offset'] : null,
 				_('PSID'),            (psid != null) ? '%d (0x%s)'.format(psid, psid.toString(16)) : null
 			]),
 			ports.ports.length ? E('h5', {}, _('Port sets')) : '',
-			...this._renderChecks(ports, (d['map-type'] == 'map-t') ? this._getBR() : null, d['map-type']),
+			...this._renderChecks(ports, (d['map-type'] == 'map-t') ? this._getBR() : null, d['map-type'], sum),
 			E('h5', {}, _('Mapping rules')),
 			E('table', { 'class': 'table' }, [
 				E('tr', { 'class': 'tr table-titles' }, [
@@ -416,6 +650,39 @@ return network.registerProtocol('map', {
 		]);
 	},
 
+	/* whether a port is ours, where, how busy; else the closest sets */
+	_describePort: function(r, port, sum) {
+		const range = mapcalc.findPort(r, port);
+		const shift = 16 - (r.offset ?? 6);
+		const fmt = (x) => (x[0] == x[1]) ? '%d'.format(x[0]) : '%d-%d'.format(x[0], x[1]);
+
+		if (range) {
+			const u = sum ? sum.ranges.filter((x) => x.start == range[0])[0] : null;
+			const busy = u ? Object.keys(u.ports).sort()
+				.map((p) => '%s %d'.format(p.toUpperCase(), u.ports[p])).join(' · ') : null;
+
+			return E('span', { 'style': 'color:#2e7d32' }, [
+				'✓ ' + _('%d is yours: range %s (A = %d)').format(port, fmt(range), range[0] >> shift),
+				u ? E('span', { 'style': 'color:inherit;opacity:.8' }, ' · ' + (u.conns
+					? _('%d active connections in this range, ports in use: %s').format(u.conns, busy)
+					: _('no active connections in this range'))) : ''
+			]);
+		}
+
+		const sorted = (r.ports || []).slice().sort((a, b) => a[0] - b[0]);
+		const below = sorted.filter((x) => x[1] < port).pop();
+		const above = sorted.filter((x) => x[0] > port)[0];
+		const near = [ below, above ].filter(Boolean).map(fmt);
+		const excluded = r.offset > 0 && (port >> shift) == 0;
+
+		return E('span', { 'style': 'color:#c62828' }, [
+			'✗ ' + (excluded
+				? _('%d is not yours: ports below %d (A = 0) are excluded (RFC 7597 5.1)').format(port, 1 << shift)
+				: _('%d is not yours').format(port)),
+			near.length ? E('span', { 'style': 'color:inherit;opacity:.8' }, ' · ' + _('closest: %s').format(near.join(', '))) : ''
+		]);
+	},
+
 	_renderPortSets: function(ports, highlight) {
 		return E('div', { 'style': 'display:flex;flex-wrap:wrap' }, ports.map(function(range) {
 			const hit = highlight != null && highlight >= range[0] && highlight <= range[1];
@@ -428,7 +695,7 @@ return network.registerProtocol('map', {
 	},
 
 	/* port and DMR checks, shared by the preview and the status dialog */
-	_renderChecks: function(r, dmr, maptype) {
+	_renderChecks: function(r, dmr, maptype, sum) {
 		const portres = E('span');
 		const dmrres = E('span');
 		const ports = E('div');
@@ -444,11 +711,7 @@ return network.registerProtocol('map', {
 				dom.content(portres, E('em', _('Invalid port')));
 			}
 			else {
-				const range = mapcalc.findPort(r, port);
-
-				dom.content(portres, range
-					? E('span', { 'style': 'color:#2e7d32' }, _('Usable, in range %d-%d').format(range[0], range[1]))
-					: E('span', { 'style': 'color:#c62828' }, _('Not in the port sets of this CE')));
+				dom.content(portres, this._describePort(r, port, sum));
 			}
 
 			dom.content(ports, this._renderPortSets(r.ports, (port > 0) ? port : null));
